@@ -723,6 +723,15 @@ public final class AccountManager<Types: AccountManagerTypes> {
     public static func getCurrentRecords(basePath: String) -> (records: [AccountRecord<Types.Attribute>], currentId: AccountRecordId?) {
         return AccountManagerImpl<Types>.getCurrentRecords(basePath: basePath)
     }
+
+    /// Read the primary account from disk for an extension that may have an
+    /// older in-memory snapshot. Unreadable state cannot authorize an action.
+    public static func persistedCurrentRecord(basePath: String) -> AccountRecord<Types.Attribute>? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: basePath + "/atomic-state")),
+              let state = try? JSONDecoder().decode(AccountManagerAtomicState<Types>.self, from: data),
+              let id = state.currentRecordId else { return nil }
+        return state.records[id]
+    }
     
     public init(basePath: String, isTemporary: Bool, isReadOnly: Bool, useCaches: Bool, removeDatabaseOnError: Bool, accessChallenge: AccountManagerAccessChallenge) {
         self.queue = sharedQueue

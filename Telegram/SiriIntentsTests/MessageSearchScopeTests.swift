@@ -91,6 +91,36 @@ final class MessageSearchScopeTests: XCTestCase {
         XCTAssertEqual(scope, .unread(excludingNotifications: []))
     }
 
+    func testCarPlaySelectionOnlyReadsTheSelectedConversation() {
+        let peerId = self.messageId(1).peerId
+        XCTAssertEqual(messageSearchScope(notificationIdentifiers: nil, notificationIdentifiersOperator: .any, identifiers: nil, conversationIdentifiers: [String(peerId.toInt64())]), .conversations([peerId]))
+    }
+
+    func testExcludedNotificationDoesNotWidenConversationSearch() {
+        let peerId = self.messageId(1).peerId
+        let scope = messageSearchScope(notificationIdentifiers: ["req-1"], notificationIdentifiersOperator: .none, identifiers: nil, conversationIdentifiers: [String(peerId.toInt64())])
+        XCTAssertEqual(scope, .conversations([peerId]))
+    }
+
+    func testExcludedNotificationDoesNotWidenInvalidConversationSearch() {
+        let scope = messageSearchScope(notificationIdentifiers: ["req-1"], notificationIdentifiersOperator: .none, identifiers: nil, conversationIdentifiers: ["garbage"])
+        XCTAssertEqual(scope, .conversations([]))
+    }
+
+    func testInvalidCarPlaySelectionDoesNotReadTheUnreadBacklog() {
+        XCTAssertEqual(messageSearchScope(notificationIdentifiers: nil, notificationIdentifiersOperator: .any, identifiers: nil, conversationIdentifiers: ["garbage"]), .conversations([]))
+    }
+
+    func testCarPlayConversationIsReadOffTheSystemIntent() {
+        let peerId = self.messageId(1).peerId
+        let intent = INSearchForMessagesIntent(recipients: nil, senders: nil, searchTerms: nil, attributes: .unread, dateTime: nil, identifiers: nil, notificationIdentifiers: nil, speakableGroupNames: nil, conversationIdentifiers: [String(peerId.toInt64())])
+        XCTAssertEqual(messageSearchScope(for: intent), .conversations([peerId]))
+    }
+
+    func testExcludedCarPlayConversationDoesNotWidenTheSearch() {
+        XCTAssertEqual(messageSearchScope(notificationIdentifiers: nil, notificationIdentifiersOperator: .any, identifiers: nil, conversationIdentifiers: [String(self.messageId(1).peerId.toInt64())], conversationIdentifiersOperator: .none), .conversations([]))
+    }
+
     func testScopeIsReadOffTheIntent() {
         let intent = INSearchForMessagesIntent(
             recipients: nil,

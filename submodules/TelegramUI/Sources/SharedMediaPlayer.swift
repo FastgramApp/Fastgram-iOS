@@ -10,6 +10,10 @@ import TelegramUniversalVideoContent
 import DeviceProximity
 import PeerMessagesMediaPlaylist
 
+func makeMessageAudioPlayer(audioSession: ManagedAudioSession, engine: TelegramEngine, fileReference: FileMediaReference, isVoice: Bool, baseRate: Double = 1.0, playAndRecord: Bool = false) -> MediaPlayer {
+    return MediaPlayer(audioSessionManager: audioSession, postbox: engine.account.postbox, userLocation: .other, userContentType: .audio, resourceReference: fileReference.resourceReference(fileReference.media.resource), streamable: isVoice ? .none : .conservative, video: false, preferSoftwareDecoding: false, enableSound: true, baseRate: baseRate, fetchAutomatically: true, playAndRecord: playAndRecord, isAudioVideoMessage: isVoice)
+}
+
 private enum SharedMediaPlaybackItem: Equatable {
     case audio(MediaPlayer)
     case instantVideo(OverlayInstantVideoNode)
@@ -232,7 +236,7 @@ final class SharedMediaPlayer {
                             case .voice, .music:
                                 switch playbackData.source {
                                     case let .telegramFile(fileReference, _, _):
-                                    strongSelf.playbackItem = .audio(MediaPlayer(audioSessionManager: strongSelf.audioSession, postbox: strongSelf.engine.account.postbox, userLocation: .other,  userContentType: .audio, resourceReference: fileReference.resourceReference(fileReference.media.resource), streamable: playbackData.type == .music ? .conservative : .none, video: false, preferSoftwareDecoding: false, enableSound: true, baseRate: rateValue, fetchAutomatically: true, playAndRecord: controlPlaybackWithProximity, isAudioVideoMessage: playbackData.type == .voice))
+                                        strongSelf.playbackItem = .audio(makeMessageAudioPlayer(audioSession: strongSelf.audioSession, engine: strongSelf.engine, fileReference: fileReference, isVoice: playbackData.type == .voice, baseRate: rateValue, playAndRecord: controlPlaybackWithProximity))
                                 }
                             case .instantVideo:
                                 if let mediaManager = strongSelf.mediaManager, let context = strongSelf.context, let item = item as? MessageMediaPlaylistItem {

@@ -149,6 +149,7 @@ private final class MediaPlayerContext {
     private let audioLevelPipe: ValuePipe<Float>
     
     fileprivate var actionAtEnd: MediaPlayerActionAtEnd = .stop
+    fileprivate var audioSessionLost: (() -> Void)?
     
     private var stoppedAtEnd = false
     
@@ -720,6 +721,9 @@ private final class MediaPlayerContext {
     
     fileprivate func pause(lostAudioSession: Bool, faded: Bool = false) {
         assert(self.queue.isCurrent())
+        if lostAudioSession {
+            self.audioSessionLost?()
+        }
         
         switch self.state {
             case .empty:
@@ -1130,6 +1134,16 @@ public final class MediaPlayer {
                 if let context = self.contextRef?.takeUnretainedValue() {
                     context.actionAtEnd = value
                 }
+            }
+        }
+    }
+
+    /// Invoked on the player queue when playback pauses because its audio session was lost.
+    public var audioSessionLost: (() -> Void)? {
+        didSet {
+            let callback = self.audioSessionLost
+            self.queue.async {
+                self.contextRef?.takeUnretainedValue().audioSessionLost = callback
             }
         }
     }

@@ -27,6 +27,11 @@ public enum PeerAvatarImageType {
     case complete
 }
 
+/// Loads the selected avatar representation, including the complete photo when available.
+public func peerAvatarImageData(account: Account, peer: EnginePeer, representation: TelegramMediaImageRepresentation, synchronousLoad: Bool = false) -> Signal<(Data, PeerAvatarImageType)?, NoError>? {
+    return peerAvatarImageData(postbox: account.postbox, peerReference: PeerReference(peer), authorOfMessage: nil, representation: representation, synchronousLoad: synchronousLoad)
+}
+
 public func peerAvatarImageData(postbox: Postbox, peerReference: PeerReference?, authorOfMessage: MessageReference?, representation: TelegramMediaImageRepresentation?, synchronousLoad: Bool) -> Signal<(Data, PeerAvatarImageType)?, NoError>? {
     if let smallProfileImage = representation {
         let resourceData = postbox.mediaBox.resourceData(smallProfileImage.resource, attemptSynchronously: synchronousLoad)

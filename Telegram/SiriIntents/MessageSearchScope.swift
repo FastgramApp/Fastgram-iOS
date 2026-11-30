@@ -15,23 +15,38 @@ enum MessageSearchScope: Equatable {
     case notifications([String])
     /// The messages Siri already knows by identifier (a "repeat", or a follow-up).
     case messages([EngineMessage.Id])
+    /// A conversation selected in the CarPlay chat list, including a muted chat.
+    case conversations([EnginePeer.Id])
     /// Every unread message, minus those behind the named notifications.
     case unread(excludingNotifications: [String])
 }
 
-func messageSearchScope(notificationIdentifiers: [String]?, notificationIdentifiersOperator: INConditionalOperator, identifiers: [String]?) -> MessageSearchScope {
+func messageSearchConversationPeerIds(_ identifiers: [String]?, op: INConditionalOperator, accountId: AccountRecordId?) -> [EnginePeer.Id]? {
+    guard let identifiers, !identifiers.isEmpty else { return nil }
+    let parsedIds = identifiers.compactMap { siriConversationPeerId($0, accountId: accountId) }
+    let peerIds = Array(Set(parsedIds)).sorted()
+    switch op {
+    case .any: return peerIds
+    case .all: return parsedIds.count == identifiers.count && peerIds.count == 1 ? peerIds : []
+    case .none: return []
+    @unknown default: return []
+    }
+}
+
+func messageSearchScope(notificationIdentifiers: [String]?, notificationIdentifiersOperator: INConditionalOperator, identifiers: [String]?, conversationIdentifiers: [String]? = nil, conversationIdentifiersOperator: INConditionalOperator = .any, accountId: AccountRecordId? = nil) -> MessageSearchScope {
+    let conversationPeerIds = messageSearchConversationPeerIds(conversationIdentifiers, op: conversationIdentifiersOperator, accountId: accountId)
     // Message identifiers are the ones this extension handed to Siri, so they name the exact
     // messages and need no lookup; they win over a notification link that may be missing.
     if let identifiers {
         let messageIds = identifiers.compactMap(EngineMessage.Id.init(string:))
         if !messageIds.isEmpty {
-            return .messages(messageIds)
+            return .messages(messageIds.filter { conversationPeerIds?.contains($0.peerId) ?? true })
         }
     }
     if let notificationIdentifiers, !notificationIdentifiers.isEmpty {
         switch notificationIdentifiersOperator {
         case .none:
-            return .unread(excludingNotifications: notificationIdentifiers)
+            break
         case .all, .any:
             return .notifications(notificationIdentifiers)
         @unknown default:
@@ -42,13 +57,19 @@ func messageSearchScope(notificationIdentifiers: [String]?, notificationIdentifi
         // Explicit identifiers this build cannot parse name nothing; do not widen to the backlog.
         return .messages([])
     }
-    return .unread(excludingNotifications: [])
+    if let conversationPeerIds {
+        return .conversations(conversationPeerIds)
+    }
+    return .unread(excludingNotifications: notificationIdentifiersOperator == .none ? notificationIdentifiers ?? [] : [])
 }
 
-func messageSearchScope(for intent: INSearchForMessagesIntent) -> MessageSearchScope {
+func messageSearchScope(for intent: INSearchForMessagesIntent, accountId: AccountRecordId? = nil) -> MessageSearchScope {
     return messageSearchScope(
         notificationIdentifiers: intent.notificationIdentifiers,
         notificationIdentifiersOperator: intent.notificationIdentifiersOperator,
-        identifiers: intent.identifiers
+        identifiers: intent.identifiers,
+        conversationIdentifiers: intent.conversationIdentifiers,
+        conversationIdentifiersOperator: intent.conversationIdentifiersOperator,
+        accountId: accountId
     )
 }
