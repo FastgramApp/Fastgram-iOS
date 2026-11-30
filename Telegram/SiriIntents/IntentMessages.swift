@@ -167,6 +167,74 @@ func unreadMessagesInConversations(postbox: Postbox, peerIds: [PeerId], history:
     }
 }
 
+/// Recent received messages, including already-read ones when Siri asks for
+/// them. Loading history does not advance any read marker; Siri's existing
+/// INSetMessageAttributeIntent is responsible for that after playback.
+func messageHistory(account: Account, peerIds: [PeerId]?, query: MessageHistoryQuery) -> Signal<[INMessage], NoError> {
+    let chats: Signal<[PeerId], NoError>
+    let includedGroups = query.includedGroupIds
+    if let peerIds {
+        chats = .single(includedGroups.map { groups in peerIds.filter(groups.contains) } ?? peerIds)
+    } else if let includedGroups {
+        chats = .single(Array(includedGroups))
+    } else {
+        chats = firstSettledValue(account.viewTracker.tailChatListView(groupId: .root, count: 20) |> map { $0.0 }, isSettled: { view in
+            return !view.entries.contains(where: { if case .HoleEntry = $0 { return true }; return false })
+        }, timeout: unreadMessagesSettleTimeout)
+        |> map { view in
+            var ids = view.entries.compactMap { entry -> PeerId? in
+                if case let .MessageEntry(data) = entry { return data.index.messageIndex.id.peerId }
+                return nil
+            }
+            // Explicit names must also work for archived or less-recent private
+            // chats outside the main list's initial window.
+            if query.sendersOperator != .none { ids.append(contentsOf: query.senderIds) }
+            return ids
+        }
+    }
+    return chats
+    |> mapToSignal { ids in
+        return messageHistory(postbox: account.postbox, accountPeerId: account.peerId, peerIds: ids, query: query, history: { peerId, readState in
+            return firstSettledValue(account.viewTracker.aroundMessageHistoryViewForLocation(.peer(peerId: peerId, threadId: nil), index: .upperBound, anchorIndex: .upperBound, count: 50, fixedCombinedReadStates: readState, orderStatistics: .combinedLocation) |> map { $0.0 }, isSettled: { !$0.isLoading }, timeout: unreadMessagesSettleTimeout)
+        })
+    }
+}
+
+/// The store-backed seam is also used by regression tests with real read states.
+func messageHistory(postbox: Postbox, accountPeerId: PeerId, peerIds: [PeerId], query: MessageHistoryQuery, history: @escaping (PeerId, MessageHistoryViewReadState?) -> Signal<MessageHistoryView, NoError>) -> Signal<[INMessage], NoError> {
+    let peerIds = Array(Set(peerIds.filter(unreadMessagesIncludePeer))).sorted()
+    guard !peerIds.isEmpty else { return .single([]) }
+    return postbox.transaction { transaction -> [(PeerId, CombinedPeerReadState?)] in
+        return peerIds.compactMap { peerId in
+            guard transaction.getPeer(peerId) != nil else { return nil }
+            return (peerId, transaction.getCombinedPeerReadState(peerId))
+        }
+    }
+    |> mapToSignal { peers -> Signal<[INMessage], NoError> in
+        guard !peers.isEmpty else { return .single([]) }
+        return combineLatest(peers.map { peerId, readState in
+            return history(peerId, readState.map { .peer([peerId: $0]) })
+            |> take(1)
+            |> map { view -> [Message] in
+                return view.entries.compactMap { entry in
+                    guard entry.message.id.peerId == peerId, query.matches(EngineMessage(entry.message), readCounters: readState.map { EnginePeerReadCounters(state: $0, isMuted: false) }, accountPeerId: accountPeerId) else { return nil }
+                    return entry.message
+                }
+            }
+        })
+        |> map { results in
+            var seen = Set<MessageId>()
+            let newest = results.flatMap { $0 }.sorted { $0.index > $1.index }
+                .filter { seen.insert($0.id).inserted }
+                .compactMap(messageWithTelegramMessage)
+            let bounded = Array(newest.prefix(MessageHistoryQuery.resultLimit))
+            // A single conversation is read in conversational order. Across
+            // conversations, start with the most recent message as before.
+            return peerIds.count == 1 ? Array(bounded.reversed()) : bounded
+        }
+    }
+}
+
 /// The same scan over the raw store, for tests; a store without holes reads the same.
 @available(iOSApplicationExtension 10.0, iOS 10.0, *)
 func unreadMessages(postbox: Postbox, accountPeerId: PeerId) -> Signal<[INMessage], NoError> {

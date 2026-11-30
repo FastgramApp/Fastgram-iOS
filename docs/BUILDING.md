@@ -57,7 +57,7 @@ FASTGRAM_BUNDLE_ID=... FASTGRAM_API_ID=... FASTGRAM_API_HASH=... FASTGRAM_TEAM_I
 
 Optional variables: `FASTGRAM_APPSTORE_ID`, `FASTGRAM_URL_SCHEME`, `FASTGRAM_APP_CENTER_ID`,
 `FASTGRAM_IS_INTERNAL_BUILD`, `FASTGRAM_IS_APPSTORE_BUILD`, `FASTGRAM_PREMIUM_IAP_PRODUCT_ID`,
-`FASTGRAM_ENABLE_SIRI`, `FASTGRAM_ENABLE_ICLOUD`, `FASTGRAM_ENABLE_COMMUNICATION_NOTIFICATIONS`.
+`FASTGRAM_ENABLE_SIRI`, `FASTGRAM_ENABLE_CARPLAY`, `FASTGRAM_ENABLE_ICLOUD`, `FASTGRAM_ENABLE_COMMUNICATION_NOTIFICATIONS`.
 
 ### CarPlay
 
@@ -69,24 +69,30 @@ your App ID and a regenerated provisioning profile containing
 `com.apple.developer.carplay-communication`. Adding the configuration flag
 does not grant that capability to an existing profile.
 
-CarPlay communication also needs the Siri Intents extension. CarPlay builds keep
-that extension even when `--disableExtensions` is used by Xcode-managed signing.
-The extension uses its own `<bundle id>.SiriIntents` provisioning profile and the
-same App Group as the host, so Siri can access the current account.
+CarPlay communication needs the Siri Intents and Notification Service extensions.
+CarPlay builds keep both even when `--disableExtensions` is used by Xcode-managed
+signing. They use their own `<bundle id>.SiriIntents` and
+`<bundle id>.NotificationService` provisioning profiles and the host's App Group.
+Siri uses the shared account data; Notification Service decrypts incoming pushes
+and supplies sender/message content instead of the generic server notification.
 
-The CarPlay scene shows the current account's recent main-list conversations
-and unread indicators. Tapping a conversation invokes the system's messaging
-flow for that conversation. Message bodies are spoken, not displayed. Secret
-chats are excluded; the list is hidden while Fastgram's passcode lock is active.
-The phone and car have separate scene delegates, and the car keeps account
-syncing active while its scene is in the foreground.
+The CarPlay scene shows the current account's conversations and existing chat
+folders. On iOS 17 and later, folders appear as native tabs above the list;
+a Folders picker keeps overflow folders accessible within CarPlay's tab limit.
+Earlier versions use a Folders button above the selected list. Folder rules,
+pins, ordering and account limits follow the phone. Tapping a conversation opens
+recent messages with spoken playback and a separate Siri reply action. Secret
+chats are excluded. The phone's Fastgram passcode lock does not interrupt the car.
+The phone and car have separate scene delegates. The car keeps account syncing
+active while its scene is in the
+foreground. See [the folder implementation plan and test checklist](carplay-folders.md).
 
 In Xcode 26's Simulator, select **I/O → External Displays → CarPlay** and launch
 Fastgram from the car's Home screen. Xcode 27 replaces Simulator with Device Hub;
 use its CarPlay Simulator with a compatible connected device if external
 displays are unavailable for the iOS simulator. Check a cold launch, updates to
-unread counts, passcode locking, account switching/logout, and disconnecting
-CarPlay while the phone stays open. Siri and the vehicle microphone still need
+unread counts, continued CarPlay access during phone passcode locking, account
+switching/logout, and disconnecting CarPlay while the phone stays open. Siri and the vehicle microphone still need
 testing on a physical CarPlay setup.
 
 Validation on 21 October 2026: the full `debug_sim_arm64` app build and

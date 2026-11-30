@@ -21,19 +21,32 @@ enum MessageSearchScope: Equatable {
     case unread(excludingNotifications: [String])
 }
 
-func messageSearchScope(notificationIdentifiers: [String]?, notificationIdentifiersOperator: INConditionalOperator, identifiers: [String]?, conversationIdentifiers: [String]? = nil, conversationIdentifiersOperator: INConditionalOperator = .any) -> MessageSearchScope {
+func messageSearchConversationPeerIds(_ identifiers: [String]?, op: INConditionalOperator, accountId: AccountRecordId?) -> [EnginePeer.Id]? {
+    guard let identifiers, !identifiers.isEmpty else { return nil }
+    let parsedIds = identifiers.compactMap { siriConversationPeerId($0, accountId: accountId) }
+    let peerIds = Array(Set(parsedIds)).sorted()
+    switch op {
+    case .any: return peerIds
+    case .all: return parsedIds.count == identifiers.count && peerIds.count == 1 ? peerIds : []
+    case .none: return []
+    @unknown default: return []
+    }
+}
+
+func messageSearchScope(notificationIdentifiers: [String]?, notificationIdentifiersOperator: INConditionalOperator, identifiers: [String]?, conversationIdentifiers: [String]? = nil, conversationIdentifiersOperator: INConditionalOperator = .any, accountId: AccountRecordId? = nil) -> MessageSearchScope {
+    let conversationPeerIds = messageSearchConversationPeerIds(conversationIdentifiers, op: conversationIdentifiersOperator, accountId: accountId)
     // Message identifiers are the ones this extension handed to Siri, so they name the exact
     // messages and need no lookup; they win over a notification link that may be missing.
     if let identifiers {
         let messageIds = identifiers.compactMap(EngineMessage.Id.init(string:))
         if !messageIds.isEmpty {
-            return .messages(messageIds)
+            return .messages(messageIds.filter { conversationPeerIds?.contains($0.peerId) ?? true })
         }
     }
     if let notificationIdentifiers, !notificationIdentifiers.isEmpty {
         switch notificationIdentifiersOperator {
         case .none:
-            return .unread(excludingNotifications: notificationIdentifiers)
+            break
         case .all, .any:
             return .notifications(notificationIdentifiers)
         @unknown default:
@@ -44,30 +57,19 @@ func messageSearchScope(notificationIdentifiers: [String]?, notificationIdentifi
         // Explicit identifiers this build cannot parse name nothing; do not widen to the backlog.
         return .messages([])
     }
-    if let conversationIdentifiers, !conversationIdentifiers.isEmpty {
-        let peerIds = Array(Set(conversationIdentifiers.compactMap { value -> EnginePeer.Id? in
-            guard let value = Int64(value) else {
-                return nil
-            }
-            let peerId = EnginePeer.Id(value)
-            return unreadMessagesIncludePeer(peerId) ? peerId : nil
-        })).sorted()
-        // A message cannot belong to two conversations at once. Unsupported or
-        // malformed explicit filters must never widen to reading unrelated chats.
-        if conversationIdentifiersOperator == .none || (conversationIdentifiersOperator == .all && peerIds.count != 1) {
-            return .conversations([])
-        }
-        return .conversations(peerIds)
+    if let conversationPeerIds {
+        return .conversations(conversationPeerIds)
     }
-    return .unread(excludingNotifications: [])
+    return .unread(excludingNotifications: notificationIdentifiersOperator == .none ? notificationIdentifiers ?? [] : [])
 }
 
-func messageSearchScope(for intent: INSearchForMessagesIntent) -> MessageSearchScope {
+func messageSearchScope(for intent: INSearchForMessagesIntent, accountId: AccountRecordId? = nil) -> MessageSearchScope {
     return messageSearchScope(
         notificationIdentifiers: intent.notificationIdentifiers,
         notificationIdentifiersOperator: intent.notificationIdentifiersOperator,
         identifiers: intent.identifiers,
         conversationIdentifiers: intent.conversationIdentifiers,
-        conversationIdentifiersOperator: intent.conversationIdentifiersOperator
+        conversationIdentifiersOperator: intent.conversationIdentifiersOperator,
+        accountId: accountId
     )
 }

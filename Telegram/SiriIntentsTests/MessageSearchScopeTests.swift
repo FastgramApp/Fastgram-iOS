@@ -96,6 +96,17 @@ final class MessageSearchScopeTests: XCTestCase {
         XCTAssertEqual(messageSearchScope(notificationIdentifiers: nil, notificationIdentifiersOperator: .any, identifiers: nil, conversationIdentifiers: [String(peerId.toInt64())]), .conversations([peerId]))
     }
 
+    func testExcludedNotificationDoesNotWidenConversationSearch() {
+        let peerId = self.messageId(1).peerId
+        let scope = messageSearchScope(notificationIdentifiers: ["req-1"], notificationIdentifiersOperator: .none, identifiers: nil, conversationIdentifiers: [String(peerId.toInt64())])
+        XCTAssertEqual(scope, .conversations([peerId]))
+    }
+
+    func testExcludedNotificationDoesNotWidenInvalidConversationSearch() {
+        let scope = messageSearchScope(notificationIdentifiers: ["req-1"], notificationIdentifiersOperator: .none, identifiers: nil, conversationIdentifiers: ["garbage"])
+        XCTAssertEqual(scope, .conversations([]))
+    }
+
     func testInvalidCarPlaySelectionDoesNotReadTheUnreadBacklog() {
         XCTAssertEqual(messageSearchScope(notificationIdentifiers: nil, notificationIdentifiersOperator: .any, identifiers: nil, conversationIdentifiers: ["garbage"]), .conversations([]))
     }

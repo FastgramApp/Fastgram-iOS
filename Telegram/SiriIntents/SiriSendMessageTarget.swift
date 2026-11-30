@@ -1,7 +1,24 @@
 import Foundation
 import Intents
 import Postbox
+import SwiftSignalKit
 import TelegramCore
+
+func siriSendAllowed(conversationIdentifier: String?, isAppLocked: @autoclosure () -> Bool, carPlayRootPath: String?) -> Bool {
+    guard let conversationIdentifier, conversationIdentifier.hasPrefix("carplay:") else {
+        return !isAppLocked()
+    }
+    guard let id = CarPlayConversationIdentifier(conversationIdentifier), let carPlayRootPath else { return false }
+    return CarPlayReplySession.isActive(id.sessionId, rootPath: carPlayRootPath)
+}
+
+func siriConversationPeerId(_ identifier: String, accountId: AccountRecordId?) -> PeerId? {
+    if let carPlay = CarPlayConversationIdentifier(identifier) {
+        guard carPlay.accountId == accountId, unreadMessagesIncludePeer(carPlay.peerId) else { return nil }
+        return carPlay.peerId
+    }
+    return MessageHistoryQuery.peerId(identifier)
+}
 
 /// The chat a Siri `INSendMessageIntent` is addressed to.
 ///
@@ -11,77 +28,26 @@ import TelegramCore
 /// into the author's private chat, so the conversation wins whenever it is present. Without
 /// one, the recipient is a person this extension resolved earlier, whose `customIdentifier`
 /// is `tg<peerId>`.
-func siriSendMessageTarget(conversationIdentifier: String?, recipientCustomIdentifier: String?) -> PeerId? {
-    if let conversationIdentifier, let peerIdValue = Int64(conversationIdentifier) {
-        return PeerId(peerIdValue)
+func siriSendMessageTarget(conversationIdentifier: String?, recipientCustomIdentifier: String?, accountId: AccountRecordId? = nil) -> PeerId? {
+    if let conversationIdentifier {
+        // An invalid explicit ID must never redirect a group reply to its author.
+        return siriConversationPeerId(conversationIdentifier, accountId: accountId)
     }
-    if let recipientCustomIdentifier, recipientCustomIdentifier.hasPrefix("tg"), let peerIdValue = Int64(recipientCustomIdentifier.dropFirst(2)) {
-        return PeerId(peerIdValue)
-    }
-    return nil
+    guard recipientCustomIdentifier?.hasPrefix("tg") == true else { return nil }
+    return MessageHistoryQuery.peerId(recipientCustomIdentifier)
 }
 
-/// Whether Siri may send a message to this peer.
-///
-/// The standalone send swallows the server's refusal, so a chat the user cannot write to has to
-/// be refused here or Siri would report the reply as sent: users that still exist and do not
-/// gate their messages (paid messages are never spent from Siri; a Premium gate is honoured
-/// unless the account is Premium), groups the user is still a member of and may post text in,
-/// never a broadcast channel (Siri can read its posts, but a "reply" there is not a thing the
-/// user can be offered), never a chat that charges for messages, and not yet a forum or
-/// monoforum, because `INMessage.conversationIdentifier` names the chat only and the reply
-/// would land in the wrong topic.
-///
-/// `cachedData` is the peer's `CachedUserData` when the store has it; it is refreshed only when
-/// the chat is opened, while the user's own flags arrive with every update, so either source
-/// saying the chat is gated is enough to refuse. `isAccountPeer` is the account itself (Saved
-/// Messages), which is never gated.
-func peerAcceptsSiriMessages(_ peer: Peer, cachedData: CachedPeerData? = nil, accountIsPremium: Bool = false, isAccountPeer: Bool = false) -> Bool {
-    switch peer {
-    case let user as TelegramUser:
-        if user.isDeleted || isServicePeer(user) {
-            return false
+/// Read/name resolution may find a peer that cannot be messaged. Always apply
+/// the same recipient policy after resolving app-only contacts or custom IDs.
+func siriRecipientDecisions(postbox: Postbox, accountPeerId: PeerId, person: INPerson) -> Signal<[SiriRecipientDecision], NoError> {
+    return matchingSiriHistoryPeople(postbox: postbox, person: person)
+    |> mapToSignal { people in
+        return postbox.transaction { transaction -> [SiriRecipientDecision] in
+            return people.map { person in
+                guard let peerId = MessageHistoryQuery.peerId(person.customIdentifier) else { return .unknown }
+                return siriRecipientDecision(transaction: transaction, accountPeerId: accountPeerId, peerId: peerId)
+            }
         }
-        if isAccountPeer {
-            return true
-        }
-        if let cachedData = cachedData as? CachedUserData, cachedData.isBlocked {
-            return false
-        }
-        // The same gate the app applies before it asks the server; Siri cannot ask, and a
-        // paid message is never something to spend from a voice reply.
-        switch localRequirementToContact(peer: user, cachedData: cachedData) {
-        case .stars:
-            return false
-        case .premium:
-            return accountIsPremium
-        case nil:
-            return true
-        }
-    case let group as TelegramGroup:
-        if group.membership != .Member {
-            return false
-        }
-        if group.flags.contains(.deactivated) || group.migrationReference != nil {
-            return false
-        }
-        return !group.hasBannedPermission(.banSendText)
-    case let channel as TelegramChannel:
-        if case .broadcast = channel.info {
-            return false
-        }
-        if channel.participationStatus != .member {
-            return false
-        }
-        if channel.flags.contains(.isForum) || channel.flags.contains(.isMonoforum) {
-            return false
-        }
-        if channel.sendPaidMessageStars != nil {
-            return false
-        }
-        return channel.hasBannedPermission(.banSendText) == nil
-    default:
-        return false
     }
 }
 

@@ -1455,10 +1455,58 @@ swift_library(
     ],
 )
 
+# Search tests compile the pure search/contact helpers without the full extension entry point.
+swift_library(
+    name = "SiriMessageHistorySupport",
+    module_name = "SiriMessageHistorySupport",
+    testonly = True,
+    srcs = [
+        "SiriIntents/IntentContacts.swift",
+        "SiriIntents/IntentMessages.swift",
+        "SiriIntents/MessageHistoryQuery.swift",
+        "SiriIntents/MessageSearchScope.swift",
+        "SiriIntents/SiriSendMessageTarget.swift",
+    ],
+    copts = ["-warnings-as-errors"],
+    deps = [
+        "//submodules/Postbox:Postbox",
+        "//submodules/TelegramCore:TelegramCore",
+        "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
+    ],
+)
+
+swift_library(
+    name = "SiriMessageHistoryTestsLib",
+    testonly = True,
+    srcs = glob(["SiriMessageHistoryTests/**/*.swift"]) + [
+        "SiriIntentsTests/IntentMessageFixtures.swift",
+        "SiriIntentsTests/TestPostbox.swift",
+    ],
+    deps = [
+        ":SiriMessageHistorySupport",
+        "//submodules/Postbox:Postbox",
+        "//submodules/TelegramCore:TelegramCore",
+        "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
+    ],
+)
+
+ios_test_runner(
+    name = "SiriMessageHistoryTestRunner",
+    device_type = "iPhone Duo",
+    os_version = "27.1",
+)
+
+ios_unit_test(
+    name = "SiriMessageHistoryTests",
+    minimum_os_version = minimum_os_version,
+    runner = ":SiriMessageHistoryTestRunner",
+    deps = [":SiriMessageHistoryTestsLib"],
+)
+
 ios_test_runner(
     name = "IntentsExtensionTestRunner",
-    device_type = "iPhone 17",
-    os_version = "26.5",
+    device_type = "iPhone Duo",
+    os_version = "27.1",
 )
 
 ios_unit_test(
@@ -1493,7 +1541,7 @@ ios_unit_test(
 )'''
 
 plist_fragment(
-    name = "IntentsEntitlements",
+    name = "MessagingExtensionEntitlements",
     extension = "entitlements",
     template = """
     <key>com.apple.security.application-groups</key>
@@ -1537,7 +1585,7 @@ ios_extension(
         ":disableProvisioningProfilesSetting": None,
         "//conditions:default": ":Intents_xcode_profile" if telegram_use_xcode_managed_codesigning else "@build_configuration//provisioning:Intents.mobileprovision",
     }),
-    entitlements = ":IntentsEntitlements.entitlements",
+    entitlements = ":MessagingExtensionEntitlements.entitlements" if telegram_use_xcode_managed_codesigning else None,
     deps = [":IntentsExtensionLib"],
     frameworks = [
         ":SwiftSignalKitFramework",
@@ -1672,6 +1720,18 @@ plist_fragment(
     )
 )
 
+local_provisioning_profile(
+    name = "NotificationService_local_profile",
+    profile_name = "iOS Team Provisioning Profile: {}.NotificationService".format(telegram_bundle_id),
+    team_id = telegram_team_id,
+)
+
+xcode_provisioning_profile(
+    name = "NotificationService_xcode_profile",
+    managed_by_xcode = True,
+    provisioning_profile = ":NotificationService_local_profile",
+)
+
 ios_extension(
     name = "NotificationServiceExtension" + notificationServiceExtensionVersion,
     bundle_id = "{telegram_bundle_id}.NotificationService".format(
@@ -1691,8 +1751,9 @@ ios_extension(
     minimum_os_version = minimum_os_version, # maintain the same minimum OS version across extensions
     provisioning_profile = select({
         ":disableProvisioningProfilesSetting": None,
-        "//conditions:default": "@build_configuration//provisioning:NotificationService.mobileprovision",
+        "//conditions:default": ":NotificationService_xcode_profile" if telegram_use_xcode_managed_codesigning else "@build_configuration//provisioning:NotificationService.mobileprovision",
     }),
+    entitlements = ":MessagingExtensionEntitlements.entitlements" if telegram_use_xcode_managed_codesigning else None,
     deps = ["//Telegram/NotificationService:NotificationServiceExtensionLib"],
     frameworks = [
         ":MtProtoKitFramework",
@@ -1702,6 +1763,19 @@ ios_extension(
         ":TelegramUIFramework",
     ],
 )
+
+carplay_scene_fragment = "" if not telegram_enable_carplay else """
+            <key>CPTemplateApplicationSceneSessionRoleApplication</key>
+            <array>
+                <dict>
+                    <key>UISceneClassName</key>
+                    <string>CPTemplateApplicationScene</string>
+                    <key>UISceneConfigurationName</key>
+                    <string>CarPlay Configuration</string>
+                    <key>UISceneDelegateClassName</key>
+                    <string>CarPlaySceneDelegate</string>
+                </dict>
+            </array>"""
 
 plist_fragment(
     name = "TelegramInfoPlist",
@@ -1826,18 +1900,7 @@ plist_fragment(
                     <key>UISceneDelegateClassName</key>
                     <string>SceneDelegate</string>
                 </dict>
-            </array>
-            <key>CPTemplateApplicationSceneSessionRoleApplication</key>
-            <array>
-                <dict>
-                    <key>UISceneClassName</key>
-                    <string>CPTemplateApplicationScene</string>
-                    <key>UISceneConfigurationName</key>
-                    <string>CarPlay Configuration</string>
-                    <key>UISceneDelegateClassName</key>
-                    <string>CarPlaySceneDelegate</string>
-                </dict>
-            </array>
+            </array>{carplay_scene_fragment}
         </dict>
     </dict>
     <key>UIBackgroundModes</key>
@@ -1911,6 +1974,7 @@ plist_fragment(
     <true/>
     """.format(
         telegram_bundle_id = telegram_bundle_id,
+        carplay_scene_fragment = carplay_scene_fragment,
     )
 )
 
@@ -1977,8 +2041,11 @@ ios_application(
         ":AppStringResources",
     ],
     extensions = select({
-        # Communication apps need SiriKit even in the minimal Xcode-managed build.
-        ":disableExtensionsSetting": [":IntentsExtension"] if telegram_enable_carplay else [],
+        # CarPlay needs SiriKit and push decryption even in the minimal Xcode-managed build.
+        ":disableExtensionsSetting": [
+            ":IntentsExtension",
+            ":NotificationServiceExtension" + notificationServiceExtensionVersion,
+        ] if telegram_enable_carplay else [],
         "//conditions:default": [
             ":ShareExtension",
             ":NotificationContentExtension",

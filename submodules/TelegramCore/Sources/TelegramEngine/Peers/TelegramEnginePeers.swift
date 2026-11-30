@@ -1685,6 +1685,23 @@ public extension TelegramEngine {
         public func isPremiumRequiredToContact(_ peerIds: [EnginePeer.Id]) -> Signal<[EnginePeer.Id: RequirementToContact], NoError> {
             return _internal_updateIsPremiumRequiredToContact(account: self.account, peerIds: peerIds)
         }
+
+        /// Tracks the same recipient eligibility used by the Siri extension.
+        public func canSendSiriMessage(to id: EnginePeer.Id) -> Signal<Bool, NoError> {
+            let isAccountPeer = id == self.account.peerId
+            let accountKey = PostboxViewKey.basicPeer(self.account.peerId)
+            let peerKey = PostboxViewKey.basicPeer(id)
+            let cachedDataKey = PostboxViewKey.cachedPeerData(peerId: id)
+            let keys = isAccountPeer ? [peerKey, cachedDataKey] : [peerKey, cachedDataKey, accountKey]
+            return self.account.postbox.combinedView(keys: keys)
+            |> map { views in
+                guard let peer = (views.views[peerKey] as? BasicPeerView)?.peer else { return false }
+                let cachedData = (views.views[cachedDataKey] as? CachedPeerDataView)?.cachedPeerData
+                let accountIsPremium = (views.views[accountKey] as? BasicPeerView)?.peer?.isPremium ?? false
+                return peerAcceptsSiriMessages(peer, cachedData: cachedData, accountIsPremium: accountIsPremium, isAccountPeer: isAccountPeer)
+            }
+            |> distinctUntilChanged
+        }
         
         public func subscribeIsPremiumRequiredForMessaging(id: EnginePeer.Id) -> Signal<Bool, NoError> {
             if id == self.account.peerId || id.namespace != Namespaces.Peer.CloudUser {

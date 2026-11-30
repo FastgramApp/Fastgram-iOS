@@ -5,7 +5,6 @@ import TelegramCore
 import Postbox
 import SwiftSignalKit
 import BuildConfig
-import Contacts
 import OpenSSLEncryptionProvider
 import AppLockState
 import UIKit
@@ -120,12 +119,14 @@ class IntentHandler: INExtension {
     }
 }
 
-@objc(IntentHandler)
 class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchForMessagesIntentHandling, INSetMessageAttributeIntentHandling, INStartCallIntentHandling {
     private let accountPromise = Promise<Account?>()
     private let allAccounts = Promise<[(AccountRecordId, PeerId, Bool)]>()
     
     private let resolvePersonsDisposable = MetaDisposable()
+    private let resolveCallContactsDisposable = MetaDisposable()
+    private let resolveHistorySendersDisposable = MetaDisposable()
+    private let resolveHistoryGroupsDisposable = MetaDisposable()
     private let actionDisposable = MetaDisposable()
     private let searchDisposable = MetaDisposable()
     
@@ -275,6 +276,9 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
     
     deinit {
         self.resolvePersonsDisposable.dispose()
+        self.resolveCallContactsDisposable.dispose()
+        self.resolveHistorySendersDisposable.dispose()
+        self.resolveHistoryGroupsDisposable.dispose()
         self.actionDisposable.dispose()
         self.searchDisposable.dispose()
     }
@@ -341,13 +345,10 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
         }
     }
     
-    private func resolve(persons: [INPerson]?, with completion: @escaping ([ResolveResult]) -> Void) {
-        if let appGroupUrl = self.appGroupUrl {
-            let rootPath = rootPathForBasePath(appGroupUrl.path)
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
-                completion([.skip])
-                return
-            }
+    private func resolve(persons: [INPerson]?, forCall: Bool = false, with completion: @escaping ([ResolveResult]) -> Void) {
+        guard !self.isMessageSearchLocked else {
+            completion([.skip])
+            return
         }
         
         let account = self.accountPromise.get()
@@ -356,249 +357,167 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
             return
         }
         
-        var filteredPersons: [INPerson] = []
-        for person in initialPersons {
-            if let contactIdentifier = person.contactIdentifier, !contactIdentifier.isEmpty {
-                filteredPersons.append(person)
-            }
-            
-            if #available(iOSApplicationExtension 10.3, iOS 10.3, *) {
-                if let siriMatches = person.siriMatches {
-                    for match in siriMatches {
-                        if let contactIdentifier = match.contactIdentifier, !contactIdentifier.isEmpty {
-                            filteredPersons.append(match)
-                        }
-                    }
-                }
-            }
-        }
-        
-        if filteredPersons.isEmpty {
+        // A call or send targets one identity. App-specific IDs can resolve
+        // without a device Contacts match.
+        guard initialPersons.count == 1 else {
             completion([.noResult])
             return
         }
-        
-        var allPersonsAlreadyMatched = true
-        for person in filteredPersons {
-            if !(person.customIdentifier ?? "").hasPrefix("tg") {
-                allPersonsAlreadyMatched = false
-                break
-            }
-        }
-        
-        if allPersonsAlreadyMatched && filteredPersons.count == 1 {
-            // A person this extension handed Siri earlier - typically the sender of a message
-            // it just read. That sender may be a channel, which is not a recipient: decide by
-            // the peer, never by the identifier alone.
-            guard let peerId = siriSendMessageTarget(conversationIdentifier: nil, recipientCustomIdentifier: filteredPersons[0].customIdentifier) else {
-                completion([.noResult])
-                return
-            }
-            self.resolvePersonsDisposable.set((account
-            |> take(1)
-            |> mapToSignal { account -> Signal<SiriRecipientDecision?, NoError> in
-                guard let account else {
-                    return .single(nil)
-                }
-                return account.postbox.transaction { transaction -> SiriRecipientDecision? in
-                    return siriRecipientDecision(transaction: transaction, accountPeerId: account.peerId, peerId: peerId)
-                }
-            }
-            |> deliverOnMainQueue).start(next: { decision in
-                switch decision {
-                case .none:
-                    completion([.noAccount])
-                case .unknown:
-                    completion([.noResult])
-                case .refused:
-                    completion([.refused])
-                case let .person(person):
-                    completion([.success(person)])
-                }
-            }))
-            return
-        }
-        
-        let stableIds = filteredPersons.compactMap({ person -> String? in
-            if let contactIdentifier = person.contactIdentifier {
-                return contactIdentifier
-            }
-            if #available(iOSApplicationExtension 10.3, iOS 10.3, *) {
-                if let siriMatches = person.siriMatches {
-                    for match in siriMatches {
-                        if let contactIdentifier = match.contactIdentifier, !contactIdentifier.isEmpty {
-                            return contactIdentifier
-                        }
-                    }
-                }
-            }
-            return nil
-        })
-        
-        let signal = matchingDeviceContacts(stableIds: stableIds)
+        let disposable = forCall ? self.resolveCallContactsDisposable : self.resolvePersonsDisposable
+        disposable.set((account
         |> take(1)
-        |> mapToSignal { matchedContacts in
-            return account
-            |> castError(IntentContactsError.self)
-            |> mapToSignal { account -> Signal<[(String, TelegramUser)], IntentContactsError> in
-                if let account = account {
-                    return matchingCloudContacts(postbox: account.postbox, contacts: matchedContacts)
-                    |> castError(IntentContactsError.self)
-                } else {
-                    return .fail(.generic)
+        |> mapToSignal { account -> Signal<[SiriRecipientDecision]?, NoError> in
+            guard let account else { return .single(nil) }
+            if forCall {
+                return matchingSiriCallPeople(postbox: account.postbox, accountPeerId: account.peerId, person: initialPersons[0])
+                |> map { $0.map(SiriRecipientDecision.person) }
+                |> map(Optional.some)
+            }
+            return siriRecipientDecisions(postbox: account.postbox, accountPeerId: account.peerId, person: initialPersons[0])
+            |> map(Optional.some)
+        }
+        |> deliverOnMainQueue).start(next: { [weak self] decisions in
+            guard self?.isMessageSearchLocked == false else { completion([.skip]); return }
+            guard let decisions else { completion([.noAccount]); return }
+            var people: [INPerson] = []
+            var refused = false
+            for decision in decisions {
+                switch decision {
+                case let .person(person): people.append(person)
+                case .refused: refused = true
+                case .unknown: break
                 }
             }
-        }
-        self.resolvePersonsDisposable.set((signal
-        |> deliverOnMainQueue).start(next: { peers in
-            if peers.isEmpty {
-                completion([.noResult])
-            } else if peers.count == 1 {
-                completion(peers.map { .success(personWithUser(stableId: $0, user: $1)) })
+            if people.count == 1 {
+                completion([.success(people[0])])
+            } else if !people.isEmpty {
+                completion([.disambiguation(people)])
             } else {
-                completion([.disambiguation(peers.map { (personWithUser(stableId: $0, user: $1)) })])
+                completion([refused ? .refused : .noResult])
             }
-        }, error: { error in
-            completion([.skip])
         }))
     }
     
     // MARK: - INSendMessageIntentHandling
     
-     public func resolveRecipients(for intent: INSendMessageIntent, with completion: @escaping ([INPersonResolutionResult]) -> Void) {
-        guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else {
-            completion([INPersonResolutionResult.notRequired()])
-            return
+    public func resolveRecipients(for intent: INSendMessageIntent, with completion: @escaping ([INPersonResolutionResult]) -> Void) {
+        self.resolveSendRecipients(intent: intent) { results in
+            completion(results.map { $0.personResolutionResult })
         }
-        self.resolve(persons: intent.recipients, with: { result in
-            completion(result.map { $0.personResolutionResult })
-        })
     }
-    
+
     @available(iOSApplicationExtension 11.0, iOS 11.0, *)
     public func resolveRecipients(for intent: INSendMessageIntent, with completion: @escaping ([INSendMessageRecipientResolutionResult]) -> Void) {
-        if let appGroupUrl = self.appGroupUrl {
-            let rootPath = rootPathForBasePath(appGroupUrl.path)
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
-                completion([INSendMessageRecipientResolutionResult.notRequired()])
-                return
-            }
-        }
-        
-        if let peerId = intent.conversationIdentifier.flatMap(Int64.init) {
-            let account = self.accountPromise.get()
-            
-            let signal = account
-            |> castError(IntentHandlingError.self)
-            |> mapToSignal { account -> Signal<INSendMessageRecipientResolutionResult, IntentHandlingError> in
-                if let account = account {
-                    // The conversation is the chat whose message Siri read: a user, or a group
-                    // when the message was a group message. A group is "recipient" enough for
-                    // Siri; the send handler routes by the conversation anyway.
-                    return account.postbox.transaction { transaction -> SiriRecipientDecision in
-                        return siriRecipientDecision(transaction: transaction, accountPeerId: account.peerId, peerId: PeerId(peerId))
-                    }
-                    |> castError(IntentHandlingError.self)
-                    |> map { decision -> INSendMessageRecipientResolutionResult in
-                        switch decision {
-                        case .unknown:
-                            return .needsValue()
-                        case .refused:
-                            return .unsupported(forReason: .messagingServiceNotEnabledForRecipient)
-                        case let .person(person):
-                            return .success(with: person)
-                        }
-                    }
-                } else {
-                    return .fail(.generic)
-                }
-            }
-            
-            self.resolvePersonsDisposable.set((signal
-            |> deliverOnMainQueue).start(next: { result in
-                completion([result])
-            }, error: { error in
-                completion([INSendMessageRecipientResolutionResult.unsupported(forReason: .noAccount)])
-            }))
-        } else {
-            guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else {
-                completion([INSendMessageRecipientResolutionResult.notRequired()])
-                return
-            }
-            self.resolve(persons: intent.recipients, with: { result in
-                completion(result.map { $0.sendMessageRecipientResulutionResult })
-            })
+        self.resolveSendRecipients(intent: intent) { results in
+            completion(results.map { $0.sendMessageRecipientResulutionResult })
         }
     }
-    
-    public func resolveContent(for intent: INSendMessageIntent, with completion: @escaping (INStringResolutionResult) -> Void) {
-        if let appGroupUrl = self.appGroupUrl {
-            let rootPath = rootPathForBasePath(appGroupUrl.path)
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
-                completion(INStringResolutionResult.notRequired())
-                return
+
+    private func resolveSendRecipients(intent: INSendMessageIntent, completion: @escaping ([ResolveResult]) -> Void) {
+        guard self.canResolveSend(intent) else {
+            completion([.skip])
+            return
+        }
+        guard let conversationIdentifier = intent.conversationIdentifier else {
+            self.resolve(persons: intent.recipients, with: completion)
+            return
+        }
+        self.resolvePersonsDisposable.set((self.accountPromise.get()
+        |> take(1)
+        |> mapToSignal { [weak self] account -> Signal<ResolveResult, NoError> in
+            guard let account else { return .single(.noAccount) }
+            guard self?.canUseSendAccount(for: intent, account: account) == true,
+                  let peerId = siriSendMessageTarget(conversationIdentifier: conversationIdentifier, recipientCustomIdentifier: nil, accountId: account.id) else {
+                return .single(.refused)
+            }
+            return account.postbox.transaction { transaction -> ResolveResult in
+                switch siriRecipientDecision(transaction: transaction, accountPeerId: account.peerId, peerId: peerId) {
+                case .unknown: return .noResult
+                case .refused: return .refused
+                case let .person(person): return .success(person)
+                }
             }
         }
-        guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else {
-            completion(INStringResolutionResult.notRequired())
+        |> deliverOnMainQueue).start(next: { [weak self] result in
+            completion([self?.canResolveSend(intent) == true ? result : .skip])
+        }))
+    }
+
+    public func resolveContent(for intent: INSendMessageIntent, with completion: @escaping (INStringResolutionResult) -> Void) {
+        guard self.canResolveSend(intent) else {
+            completion(.notRequired())
             return
         }
         if let text = intent.content, !text.isEmpty {
-            completion(INStringResolutionResult.success(with: text))
+            completion(.success(with: text))
         } else {
-            completion(INStringResolutionResult.needsValue())
+            completion(.needsValue())
         }
     }
-    
+
+    private func sendMessageTarget(for intent: INSendMessageIntent, account: Account) -> PeerId? {
+        guard intent.conversationIdentifier != nil || intent.recipients?.count == 1 else { return nil }
+        return siriSendMessageTarget(conversationIdentifier: intent.conversationIdentifier, recipientCustomIdentifier: intent.recipients?.first?.customIdentifier, accountId: account.id)
+    }
+
+    private func canResolveSend(_ intent: INSendMessageIntent) -> Bool {
+        return siriSendAllowed(conversationIdentifier: intent.conversationIdentifier, isAppLocked: self.isMessageSearchLocked, carPlayRootPath: self.rootPath)
+    }
+
+    private func sendFailureCode(for intent: INSendMessageIntent) -> INSendMessageIntentResponseCode {
+        return intent.conversationIdentifier?.hasPrefix("carplay:") == true ? .failure : .failureRequiringAppLaunch
+    }
+
+    private func canUseSendAccount(for intent: INSendMessageIntent, account: Account) -> Bool {
+        guard let identifier = intent.conversationIdentifier, let carPlay = CarPlayConversationIdentifier(identifier) else { return true }
+        guard carPlay.accountId == account.id, let rootPath = self.rootPath else { return false }
+        // The extension may outlive an account switch in the app. Read the
+        // persisted primary account again before confirming or sending.
+        let current = AccountManager<TelegramAccountManagerTypes>.persistedCurrentRecord(basePath: rootPath + "/accounts-metadata")
+        return usableAccountRecordId(current) == carPlay.accountId
+    }
+
     public func confirm(intent: INSendMessageIntent, completion: @escaping (INSendMessageIntentResponse) -> Void) {
-        if let appGroupUrl = self.appGroupUrl {
-            let rootPath = rootPathForBasePath(appGroupUrl.path)
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
-                let userActivity = NSUserActivity(activityType: NSStringFromClass(INSendMessageIntent.self))
-                let response = INSendMessageIntentResponse(code: .failureRequiringAppLaunch, userActivity: userActivity)
-                completion(response)
-                return
-            }
-        }
         let userActivity = NSUserActivity(activityType: NSStringFromClass(INSendMessageIntent.self))
-        guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else {
-            let response = INSendMessageIntentResponse(code: .failureRequiringAppLaunch, userActivity: userActivity)
-            completion(response)
+        let failureCode = self.sendFailureCode(for: intent)
+        guard self.canResolveSend(intent) else {
+            completion(INSendMessageIntentResponse(code: failureCode, userActivity: userActivity))
             return
         }
-        let response = INSendMessageIntentResponse(code: .ready, userActivity: userActivity)
-        completion(response)
-    }
-    
-    public func handle(intent: INSendMessageIntent, completion: @escaping (INSendMessageIntentResponse) -> Void) {
-        if let appGroupUrl = self.appGroupUrl {
-            let rootPath = rootPathForBasePath(appGroupUrl.path)
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
-                let userActivity = NSUserActivity(activityType: NSStringFromClass(INSendMessageIntent.self))
-                let response = INSendMessageIntentResponse(code: .failureRequiringAppLaunch, userActivity: userActivity)
-                completion(response)
+        self.actionDisposable.set((self.accountPromise.get()
+        |> take(1)
+        |> deliverOnMainQueue).start(next: { [weak self] account in
+            guard let self, self.canResolveSend(intent), let account, self.sendMessageTarget(for: intent, account: account) != nil, self.canUseSendAccount(for: intent, account: account) else {
+                completion(INSendMessageIntentResponse(code: failureCode, userActivity: userActivity))
                 return
             }
+            completion(INSendMessageIntentResponse(code: .ready, userActivity: userActivity))
+        }))
+    }
+
+    public func handle(intent: INSendMessageIntent, completion: @escaping (INSendMessageIntentResponse) -> Void) {
+        let failureCode = self.sendFailureCode(for: intent)
+        guard self.canResolveSend(intent) else {
+            let userActivity = NSUserActivity(activityType: NSStringFromClass(INSendMessageIntent.self))
+            completion(INSendMessageIntentResponse(code: failureCode, userActivity: userActivity))
+            return
         }
-        
+
         self.actionDisposable.set((self.accountPromise.get()
         |> castError(IntentHandlingError.self)
         |> take(1)
-        |> mapToSignal { account -> Signal<Void, IntentHandlingError> in
-            guard let account = account else {
+        |> mapToSignal { [weak self] account -> Signal<Void, IntentHandlingError> in
+            guard let self, let account, let peerId = self.sendMessageTarget(for: intent, account: account) else {
                 return .fail(.generic)
             }
-            guard let peerId = siriSendMessageTarget(conversationIdentifier: intent.conversationIdentifier, recipientCustomIdentifier: intent.recipients?.first?.customIdentifier) else {
-                return .fail(.generic)
-            }
-            
+
             account.shouldBeServiceTaskMaster.set(.single(.now))
             return account.postbox.transaction { transaction -> Bool in
                 return siriRecipientAccepted(transaction: transaction, accountPeerId: account.peerId, peerId: peerId)
             }
             |> castError(IntentHandlingError.self)
-            |> mapToSignal { accepted -> Signal<Void, IntentHandlingError> in
-                guard accepted else {
+            |> mapToSignal { [weak self] accepted -> Signal<Void, IntentHandlingError> in
+                guard let self, accepted, self.canResolveSend(intent), self.canUseSendAccount(for: intent, account: account) else {
                     return .fail(.generic)
                 }
                 // A refused send fails here (StandaloneSendMessage no longer swallows the
@@ -617,7 +536,7 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
         }
         |> deliverOnMainQueue).start(error: { _ in
             let userActivity = NSUserActivity(activityType: NSStringFromClass(INSendMessageIntent.self))
-            let response = INSendMessageIntentResponse(code: .failureRequiringAppLaunch, userActivity: userActivity)
+            let response = INSendMessageIntentResponse(code: failureCode, userActivity: userActivity)
             completion(response)
         }, completed: {
             let userActivity = NSUserActivity(activityType: NSStringFromClass(INSendMessageIntent.self))
@@ -627,20 +546,80 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
     }
     
     // MARK: - INSearchForMessagesIntentHandling
+
+    private var isMessageSearchLocked: Bool {
+        guard let appGroupUrl = self.appGroupUrl else { return true }
+        let path = appLockStatePath(rootPath: rootPathForBasePath(appGroupUrl.path))
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)), let state = try? JSONDecoder().decode(LockState.self, from: data) else { return false }
+        return isAppLocked(state: state)
+    }
     
     public func resolveAttributes(for intent: INSearchForMessagesIntent, with completion: @escaping (INMessageAttributeOptionsResolutionResult) -> Void) {
-        completion(.success(with: .unread))
+        let supported: INMessageAttributeOptions = [.read, .unread]
+        guard intent.attributes.subtracting(supported).isEmpty else {
+            completion(.unsupported())
+            return
+        }
+        // Do not rewrite an explicit read/recent request into an unread search.
+        completion(intent.attributes.isEmpty ? .notRequired() : .success(with: intent.attributes))
+    }
+
+    private func resolveHistoryPeople(_ people: [INPerson], disposable: MetaDisposable, completion: @escaping ([[INPerson]]?) -> Void) {
+        guard !self.isMessageSearchLocked else {
+            completion(nil)
+            return
+        }
+        disposable.set((self.accountPromise.get()
+        |> take(1)
+        |> mapToSignal { account -> Signal<[[INPerson]], NoError> in
+            guard let account else { return .single(people.map { _ in [] }) }
+            return combineLatest(people.map { matchingSiriHistoryPeople(postbox: account.postbox, person: $0) })
+        }
+        |> deliverOnMainQueue).start(next: { [weak self] matches in
+            completion(self?.isMessageSearchLocked == false ? matches : nil)
+        }))
+    }
+
+    public func resolveSenders(for intent: INSearchForMessagesIntent, with completion: @escaping ([INPersonResolutionResult]) -> Void) {
+        guard let senders = intent.senders, !senders.isEmpty else {
+            completion([.notRequired()])
+            return
+        }
+        self.resolveHistoryPeople(senders, disposable: self.resolveHistorySendersDisposable, completion: { matches in
+            guard let matches else { completion([.notRequired()]); return }
+            completion(matches.map { people in
+                if people.count == 1 { return .success(with: people[0]) }
+                if people.isEmpty { return .unsupported() }
+                return .disambiguation(with: people)
+            })
+        })
+    }
+
+    public func resolveSpeakableGroupNames(for intent: INSearchForMessagesIntent, with completion: @escaping ([INSpeakableStringResolutionResult]) -> Void) {
+        guard let names = intent.speakableGroupNames, !names.isEmpty else {
+            completion([.notRequired()])
+            return
+        }
+        let people = names.map { INPerson(personHandle: INPersonHandle(value: $0.spokenPhrase, type: .unknown), nameComponents: nil, displayName: $0.spokenPhrase, image: nil, contactIdentifier: nil, customIdentifier: $0.vocabularyIdentifier) }
+        self.resolveHistoryPeople(people, disposable: self.resolveHistoryGroupsDisposable, completion: { matches in
+            guard let matches else { completion([.notRequired()]); return }
+            completion(matches.map { people in
+                let groups = people.compactMap { person -> INSpeakableString? in
+                    guard let identifier = person.customIdentifier, let id = MessageHistoryQuery.peerId(identifier), id.namespace != Namespaces.Peer.CloudUser else { return nil }
+                    return INSpeakableString(vocabularyIdentifier: identifier, spokenPhrase: person.displayName, pronunciationHint: nil)
+                }
+                if groups.count == 1 { return .success(with: groups[0]) }
+                if groups.isEmpty { return .unsupported() }
+                return .disambiguation(with: groups)
+            })
+        })
     }
     
     public func handle(intent: INSearchForMessagesIntent, completion: @escaping (INSearchForMessagesIntentResponse) -> Void) {
-        if let appGroupUrl = self.appGroupUrl {
-            let rootPath = rootPathForBasePath(appGroupUrl.path)
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
-                let userActivity = NSUserActivity(activityType: NSStringFromClass(INSearchForMessagesIntent.self))
-                let response = INSearchForMessagesIntentResponse(code: .failureRequiringAppLaunch, userActivity: userActivity)
-                completion(response)
-                return
-            }
+        if self.isMessageSearchLocked {
+            let userActivity = NSUserActivity(activityType: NSStringFromClass(INSearchForMessagesIntent.self))
+            completion(INSearchForMessagesIntentResponse(code: .failureRequiringAppLaunch, userActivity: userActivity))
+            return
         }
         
         self.actionDisposable.set((self.accountPromise.get()
@@ -663,12 +642,14 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
             |> castError(IntentHandlingError.self)
             |> take(1)
             |> mapToSignal { _ -> Signal<[INMessage], IntentHandlingError> in
-                let scope = messageSearchScope(for: intent)
+                let scope = messageSearchScope(for: intent, accountId: account.id)
+                let query = MessageHistoryQuery(intent: intent, accountPeerId: account.peerId)
                 Logger.shared.log("SiriIntents", "INSearchForMessagesIntent notificationIdentifiers: \(intent.notificationIdentifiers ?? []), operator: \(intent.notificationIdentifiersOperator.rawValue), identifiers: \(intent.identifiers ?? []), scope: \(scope)")
 
                 let messages: Signal<[INMessage], NoError>
                 switch scope {
                 case let .notifications(requestIdentifiers):
+                    let conversationPeerIds = messageSearchConversationPeerIds(intent.conversationIdentifiers, op: intent.conversationIdentifiersOperator, accountId: account.id)
                     // An announce: only what these notifications stand for. A notification
                     // this build never recorded yields nothing rather than the unread backlog.
                     // The link is looked up in the current account only, which is also the
@@ -681,40 +662,59 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
                     }
                     |> mapToSignal { ids -> Signal<[INMessage], NoError> in
                         Logger.shared.log("SiriIntents", "INSearchForMessagesIntent resolved \(ids.count) of \(requestIdentifiers.count) notification identifiers: \(ids)")
-                        return getMessages(account: account, ids: ids)
+                        return getMessages(account: account, ids: ids.filter { conversationPeerIds?.contains($0.peerId) ?? true })
                     }
                 case let .messages(ids):
                     messages = getMessages(account: account, ids: ids)
                 case let .conversations(peerIds):
-                    messages = unreadMessagesInConversations(postbox: account.postbox, peerIds: peerIds, history: { peerId, readState in
-                        return firstSettledValue(account.viewTracker.aroundMessageHistoryViewForLocation(.peer(peerId: peerId, threadId: nil), index: .upperBound, anchorIndex: .upperBound, count: 20, fixedCombinedReadStates: readState, orderStatistics: .combinedLocation) |> map { $0.0 }, isSettled: { !$0.isLoading }, timeout: unreadMessagesSettleTimeout)
-                    })
-                case let .unread(excludingNotifications):
-                    if excludingNotifications.isEmpty {
+                    guard let query else {
+                        messages = .single([])
+                        break
+                    }
+                    if query.readFilter == .unread && !query.hasContentFilters {
+                        messages = unreadMessagesInConversations(postbox: account.postbox, peerIds: peerIds, history: { peerId, readState in
+                            return firstSettledValue(account.viewTracker.aroundMessageHistoryViewForLocation(.peer(peerId: peerId, threadId: nil), index: .upperBound, anchorIndex: .upperBound, count: 20, fixedCombinedReadStates: readState, orderStatistics: .combinedLocation) |> map { $0.0 }, isSettled: { !$0.isLoading }, timeout: unreadMessagesSettleTimeout)
+                        })
+                    } else {
+                        messages = messageHistory(account: account, peerIds: peerIds, query: query)
+                    }
+                case .unread:
+                    guard let query else {
+                        messages = .single([])
+                        break
+                    }
+                    if query.readFilter == .unread && !query.hasContentFilters {
                         messages = unreadMessages(account: account)
                     } else {
-                        messages = account.postbox.transaction { transaction -> Set<String> in
-                            return Set(excludingNotifications.compactMap { requestIdentifier in
-                                return _internal_getNotificationRequestMessageId(transaction: transaction, requestIdentifier: requestIdentifier)
-                            }.map(intentMessageIdentifier))
-                        }
-                        |> mapToSignal { excludedIdentifiers -> Signal<[INMessage], NoError> in
-                            return unreadMessages(account: account)
-                            |> map { messages -> [INMessage] in
-                                return messages.filter { !excludedIdentifiers.contains($0.identifier) }
-                            }
-                        }
+                        messages = messageHistory(account: account, peerIds: nil, query: query)
                     }
                 }
-                return messages
+                let filteredMessages: Signal<[INMessage], NoError>
+                if intent.notificationIdentifiersOperator == .none, let excludedNotifications = intent.notificationIdentifiers, !excludedNotifications.isEmpty {
+                    filteredMessages = account.postbox.transaction { transaction -> Set<String> in
+                        return Set(excludedNotifications.compactMap { requestIdentifier in
+                            return _internal_getNotificationRequestMessageId(transaction: transaction, requestIdentifier: requestIdentifier)
+                        }.map(intentMessageIdentifier))
+                    }
+                    |> mapToSignal { excludedIdentifiers in
+                        return messages |> map { $0.filter { !excludedIdentifiers.contains($0.identifier) } }
+                    }
+                } else {
+                    filteredMessages = messages
+                }
+                return filteredMessages
                 |> castError(IntentHandlingError.self)
                 |> afterDisposed {
                     account.shouldBeServiceTaskMaster.set(.single(.never))
                 }
             }
         }
-        |> deliverOnMainQueue).start(next: { messages in
+        |> deliverOnMainQueue).start(next: { [weak self] messages in
             let userActivity = NSUserActivity(activityType: NSStringFromClass(INSearchForMessagesIntent.self))
+            guard self?.isMessageSearchLocked == false else {
+                completion(INSearchForMessagesIntentResponse(code: .failureRequiringAppLaunch, userActivity: userActivity))
+                return
+            }
             let response = INSearchForMessagesIntentResponse(code: .success, userActivity: userActivity)
             response.messages = messages
             completion(response)
@@ -837,11 +837,7 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
             }
         }
         
-        guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else {
-            completion([INStartCallContactResolutionResult.notRequired()])
-            return
-        }
-        self.resolve(persons: intent.contacts, with: { result in
+        self.resolve(persons: intent.contacts, forCall: true, with: { result in
             completion(result.map { $0.contactResolutionResult })
         })
     }
@@ -865,20 +861,18 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
         |> castError(IntentHandlingError.self)
         |> take(1)
         |> mapToSignal { account -> Signal<PeerId, IntentHandlingError> in
-            guard let contact = intent.contacts?.first, let customIdentifier = contact.customIdentifier, customIdentifier.hasPrefix("tg") else {
+            guard let account, let contacts = intent.contacts, contacts.count == 1, let contact = contacts.first else {
                 return .fail(.generic)
             }
-            
-            guard let peerIdValue = Int64(String(customIdentifier[customIdentifier.index(customIdentifier.startIndex, offsetBy: 2)...])) else {
-                return .fail(.generic)
+
+            return account.postbox.transaction { transaction in
+                return siriCallPeerId(transaction: transaction, accountPeerId: account.peerId, person: contact)
             }
-            
-            let peerId = PeerId(peerIdValue)
-            if peerId.namespace != Namespaces.Peer.CloudUser {
-                return .fail(.generic)
+            |> castError(IntentHandlingError.self)
+            |> mapToSignal { peerId -> Signal<PeerId, IntentHandlingError> in
+                guard let peerId else { return .fail(.generic) }
+                return .single(peerId)
             }
-            
-            return .single(peerId)
         }
         |> deliverOnMainQueue).start(next: { peerId in
             let userActivity = NSUserActivity(activityType: NSStringFromClass(INStartCallIntent.self))

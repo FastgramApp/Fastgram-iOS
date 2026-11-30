@@ -35,7 +35,7 @@ private func parseAppSpecificContactReference(_ value: String) -> PeerId? {
         return nil
     }
     let idString = String(value[value.index(value.startIndex, offsetBy: phonebookUsernamePrefix.count)...])
-    if let id = Int64(idString) {
+    if let id = Int64(idString), (0 ..< (1 << 56)).contains(id) {
         return PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(id))
     }
     return nil
@@ -57,8 +57,11 @@ private func cleanPhoneNumber(_ text: String) -> String {
 
 @available(iOSApplicationExtension 10.0, iOS 10.0, *)
 func matchingDeviceContacts(stableIds: [String]) -> Signal<[MatchingDeviceContact], IntentContactsError> {
-    guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else {
-        return .fail(.generic)
+    let status = CNContactStore.authorizationStatus(for: .contacts)
+    if status != .authorized {
+        guard #available(iOSApplicationExtension 18.0, iOS 18.0, *), status == .limited else {
+            return .fail(.generic)
+        }
     }
     let store = CNContactStore()
     guard let contacts = try? store.unifiedContacts(matching: CNContact.predicateForContacts(withIdentifiers: stableIds), keysToFetch: [CNContactFormatter.descriptorForRequiredKeys(for: .fullName), CNContactPhoneNumbersKey as CNKeyDescriptor, CNContactUrlAddressesKey as CNKeyDescriptor]) else {
@@ -162,6 +165,68 @@ func matchingCloudContact(postbox: Postbox, peerId: PeerId) -> Signal<TelegramUs
             return user
         } else {
             return nil
+        }
+    }
+}
+
+/// Resolve search senders independently of send permission: a broadcast channel
+/// can be read even though Siri must refuse to send a message to it.
+func matchingSiriHistoryPeople(postbox: Postbox, person: INPerson, deviceContacts: @escaping ([String]) -> Signal<[MatchingDeviceContact], IntentContactsError> = matchingDeviceContacts) -> Signal<[INPerson], NoError> {
+    let hasIdentity = person.customIdentifier != nil || person.contactIdentifier?.isEmpty == false
+    let candidates = !hasIdentity && person.siriMatches?.isEmpty == false ? person.siriMatches ?? [person] : [person]
+    return combineLatest(candidates.map { candidate -> Signal<[INPerson], NoError> in
+        let customId = candidate.customIdentifier ?? (candidate.contactIdentifier?.hasPrefix("tg") == true ? candidate.contactIdentifier : nil)
+        if let customId {
+            guard let peerId = MessageHistoryQuery.peerId(customId) else { return .single([]) }
+            return postbox.transaction { transaction -> [INPerson] in
+                guard let peer = transaction.getPeer(peerId) else { return [] }
+                return [personWithPeer(stableId: candidate.contactIdentifier ?? "tg\(peerId.toInt64())", peer: peer)]
+            }
+        }
+        func localNameMatches() -> Signal<[INPerson], NoError> {
+            let name = candidate.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return .single([]) }
+            return postbox.searchPeers(query: name)
+            |> take(1)
+            |> map { peers -> [INPerson] in
+                return peers.compactMap { rendered in
+                    guard let peer = rendered.peer, unreadMessagesIncludePeer(peer.id) else { return nil }
+                    return personWithPeer(stableId: "tg\(peer.id.toInt64())", peer: peer)
+                }
+            }
+        }
+        if let stableId = candidate.contactIdentifier, !stableId.isEmpty {
+            return deviceContacts([stableId])
+            |> mapToSignal { contacts -> Signal<[INPerson], IntentContactsError> in
+                return matchingCloudContacts(postbox: postbox, contacts: contacts)
+                |> map { $0.map { personWithUser(stableId: $0.0, user: $0.1) } }
+                |> castError(IntentContactsError.self)
+            }
+            // Once Siri has picked a system contact, only a verified mapping
+            // may resolve it. Local name search is for a name without an identity.
+            |> `catch` { _ in .single([]) }
+        }
+        return localNameMatches()
+    })
+    |> map { matches in
+        var seen = Set<String>()
+        return matches.flatMap { $0 }.filter { seen.insert($0.customIdentifier ?? "").inserted }
+    }
+}
+
+func siriCallPeerId(transaction: Transaction, accountPeerId: PeerId, person: INPerson) -> PeerId? {
+    guard let identifier = person.customIdentifier, identifier.hasPrefix("tg"),
+          let peerId = MessageHistoryQuery.peerId(identifier), peerId != accountPeerId,
+          let user = transaction.getPeer(peerId) as? TelegramUser,
+          !user.isDeleted, user.botInfo == nil, !isServicePeer(user) else { return nil }
+    return peerId
+}
+
+func matchingSiriCallPeople(postbox: Postbox, accountPeerId: PeerId, person: INPerson) -> Signal<[INPerson], NoError> {
+    return matchingSiriHistoryPeople(postbox: postbox, person: person)
+    |> mapToSignal { people in
+        return postbox.transaction { transaction in
+            return people.filter { siriCallPeerId(transaction: transaction, accountPeerId: accountPeerId, person: $0) != nil }
         }
     }
 }
