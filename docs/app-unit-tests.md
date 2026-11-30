@@ -3,6 +3,13 @@
 What each app-side test target pins, and what it shows about running app code in a test process. Run one
 with `Make.py test --target <label>` (root `CLAUDE.md`, "Running tests").
 
+`//Telegram:SiriMessageHistoryTests` covers recent and already-read Siri message
+searches against a real Postbox store: read-status and sender/date/text filters,
+result ordering and limits, unchanged read markers, identity resolution and exact
+notification scopes. It compiles the production helpers without the extension's
+entry-point classes, and uses the installed iPhone Duo / iOS 27.1 simulator.
+See [Siri message history](siri-message-history.md) for its user-facing boundaries.
+
 `//submodules/TextFormat:TextFormatTests` covers the mention/date link codecs.
 
 `//submodules/Postbox:PostboxTests` covers `SqliteValueBox` and individual Postbox tables directly against an in-memory

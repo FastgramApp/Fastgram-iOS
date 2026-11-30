@@ -1,4 +1,14 @@
-load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
+load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library", "swift_test")
+
+# Host-only tests compile the production layout without app, CarPlay, or strings dependencies.
+swift_test(
+    name = "CarPlayFolderLayoutTests",
+    srcs = [
+        "Sources/CarPlayFolderLayout.swift",
+        "Tests/CarPlayFolderLayoutTests.swift",
+    ],
+    copts = ["-warnings-as-errors"],
+)
 
 filegroup(
     name = "TelegramUIResources",
